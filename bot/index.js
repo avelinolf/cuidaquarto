@@ -25,6 +25,13 @@ const AUTORIZADOS = (process.env.AUTHORIZED_NUMBERS || '')
   .map((n) => n.replace(/\D/g, ''))
   .filter(Boolean);
 
+// Opcional: identificadores internos (@lid) dos numeros autorizados, caso o WhatsApp
+// nao revele o telefone. Aparecem no campo "de" de logs/auditoria.jsonl.
+const AUTORIZADOS_LID = (process.env.AUTHORIZED_LIDS || '')
+  .split(',')
+  .map((n) => n.replace(/\D/g, ''))
+  .filter(Boolean);
+
 const DISPOSITIVOS = ['ventilador', 'luz', 'umidificador']; // allowlist
 const LIMITE_MSG_POR_MIN = 10;
 
@@ -153,53 +160,110 @@ function tratarComandoDireto(texto) {
   return null; // nao e comando direto
 }
 
-wa.on('message', async (msg) => {
+// Marca nas mensagens do bot: evita que ele reaja as proprias respostas
+// quando o numero autorizado e o mesmo que escaneou o QR (conversa "Voce").
+const MARCA = '🤖 ';
+
+// Responde no mesmo chat sem usar msg.reply (que falha em chats @lid por causa do sendSeen).
+async function responder(msg, texto) {
+  const chatId = msg.fromMe ? msg.to : msg.from;
   try {
-    if (msg.from.endsWith('@g.us') || msg.fromMe) return; // ignora grupos e proprias
-    const contato = await msg.getContact();
-    const numero = String(contato.number || '').replace(/\D/g, '');
+    await wa.sendMessage(chatId, MARCA + texto, { sendSeen: false });
+    auditar({ para: chatId, texto, resultado: 'resposta_enviada' });
+  } catch (e) {
+    console.error('[whatsapp] FALHA ao responder em', chatId, '->', e.message);
+    auditar({ para: chatId, texto, resultado: 'falha_resposta', erro: e.message });
+  }
+}
 
-    if (!AUTORIZADOS.includes(numero)) {
-      auditar({ de: numero, texto: msg.body, resultado: 'ignorado_nao_autorizado' });
-      return; // silencio total
-    }
+async function processar(msg, numero) {
+  if (![...AUTORIZADOS, ...AUTORIZADOS_LID].includes(numero)) {
+    auditar({ de: numero, texto: msg.body, resultado: 'ignorado_nao_autorizado' });
+    return; // silencio total
+  }
 
-    if (!dentroDoLimite(numero)) {
-      auditar({ de: numero, texto: msg.body, resultado: 'rate_limit' });
-      await msg.reply('⏳ Muitas mensagens. Aguarde um minuto.');
+  if (!dentroDoLimite(numero)) {
+    auditar({ de: numero, texto: msg.body, resultado: 'rate_limit' });
+    await responder(msg, '⏳ Muitas mensagens. Aguarde um minuto.');
+    return;
+  }
+
+  const texto = (msg.body || '').trim();
+  if (!texto) return;
+
+  if (texto.startsWith('/')) {
+    const r = tratarComandoDireto(texto);
+    if (r) {
+      auditar({ de: numero, texto, entendido: 'comando_direto', executado: r.executado });
+      await responder(msg, r.resposta);
       return;
     }
+  }
 
-    const texto = (msg.body || '').trim();
-    if (!texto) return;
+  // Texto livre: encaminha ao agente LLM.
+  mqttClient.publish(TOPICO_ENTRADA, JSON.stringify({ de: numero, texto, ts: Date.now() }));
+  auditar({ de: numero, texto, entendido: 'encaminhado_ao_agente' });
+}
 
-    if (texto.startsWith('/')) {
-      const r = tratarComandoDireto(texto);
-      if (r) {
-        auditar({ de: numero, texto, entendido: 'comando_direto', executado: r.executado });
-        await msg.reply(r.resposta);
-        return;
-      }
-    }
-
-    // Texto livre: encaminha ao agente LLM.
-    mqttClient.publish(
-      TOPICO_ENTRADA,
-      JSON.stringify({ de: numero, texto, ts: Date.now() })
-    );
-    auditar({ de: numero, texto, entendido: 'encaminhado_ao_agente' });
+// Mensagens recebidas de OUTROS numeros autorizados
+wa.on('message', async (msg) => {
+  try {
+    if (msg.from.endsWith('@g.us') || msg.fromMe) return;
+    const contato = await msg.getContact();
+    const id = (v) => String(v || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    const candidatos = [contato.number, contato.id && contato.id.user, msg.from].map(id).filter(Boolean);
+    const permitidos = [...AUTORIZADOS, ...AUTORIZADOS_LID];
+    const numero = candidatos.find((c) => permitidos.includes(c)) || candidatos[0] || '';
+    // DEPURACAO (pode remover depois)
+    console.log(`[debug] recebida: from=${msg.from} candidatos=${JSON.stringify(candidatos)} autorizado=${permitidos.includes(numero)} texto="${(msg.body || '').slice(0, 40)}"`);
+    await processar(msg, numero);
   } catch (e) {
     console.error('[whatsapp] erro ao tratar mensagem:', e);
   }
 });
 
-async function enviar(numero, texto) {
-  const id = await wa.getNumberId(numero);
-  if (!id) {
-    console.error('[whatsapp] numero nao encontrado no WhatsApp:', numero);
-    return;
+// Conversa "Voce" (mensagem para si mesmo): vale quando o numero autorizado
+// e o mesmo que escaneou o QR.
+wa.on('message_create', async (msg) => {
+  try {
+    if (!msg.fromMe) return;
+    if ((msg.body || '').startsWith(MARCA)) return;        // ignora respostas do proprio bot
+    const id = (v) => String(v || '').split('@')[0].split(':')[0];
+    const proprio = id(wa.info.wid._serialized);
+
+    // A conversa "Voce" pode vir com o destino como LID (identificador interno),
+    // entao perguntamos ao WhatsApp quem e o contato do chat.
+    const chat = await msg.getChat();
+    if (chat.isGroup) return;
+    const contatoChat = await chat.getContact();
+    const ehVoce =
+      contatoChat.isMe === true ||
+      id(contatoChat.number) === proprio ||
+      id(msg.to) === proprio;
+
+    // DEPURACAO (pode remover depois)
+    console.log(`[debug] enviada por mim: to=${msg.to} ehVoce=${ehVoce} texto="${(msg.body || '').slice(0, 40)}"`);
+
+    if (!ehVoce) return;                                   // so a conversa consigo mesmo
+    await processar(msg, proprio);
+  } catch (e) {
+    console.error('[whatsapp] erro na conversa propria:', e);
   }
-  await wa.sendMessage(id._serialized, texto);
+});
+
+async function enviar(numero, texto) {
+  let chatId;
+  if (AUTORIZADOS_LID.includes(numero)) {
+    chatId = `${numero}@lid`; // identificador interno: nao passa por getNumberId
+  } else {
+    const id = await wa.getNumberId(numero);
+    if (!id) {
+      console.error('[whatsapp] numero nao encontrado no WhatsApp:', numero);
+      return;
+    }
+    chatId = id._serialized;
+  }
+  await wa.sendMessage(chatId, MARCA + texto, { sendSeen: false });
 }
 
 async function tratarSaida(payload) {
@@ -217,7 +281,7 @@ async function tratarSaida(payload) {
   if (dados.destino === 'autorizados') destinos = AUTORIZADOS;
   else {
     const n = String(dados.destino || '').replace(/\D/g, '');
-    destinos = AUTORIZADOS.includes(n) ? [n] : []; // nunca envia fora da lista
+    destinos = AUTORIZADOS.includes(n) || AUTORIZADOS_LID.includes(n) ? [n] : []; // nunca envia fora da lista
   }
 
   for (const n of destinos) {

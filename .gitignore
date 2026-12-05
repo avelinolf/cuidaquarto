@@ -12,3 +12,9 @@ homeassistant/secrets.yaml
 homeassistant/home-assistant_v2.db*
 homeassistant/*.log*
 logs/
+
+homeassistant/.ha_run.lock
+
+homeassistant/.cache/
+homeassistant/.ha_run.lock
+homeassistant/.HA_VERSION
