@@ -1,12 +1,3 @@
-// Bot WhatsApp <-> MQTT do CuidaQuarto.
-//
-// Papel: ponte. Recebe mensagens, filtra por numero autorizado e rate limit,
-// e publica texto livre em bot/entrada (para o agente LLM). Mensagens vindas de
-// bot/saida sao enviadas no WhatsApp.
-//
-// Fallback (sem LLM): comandos /ligar, /desligar, /status, /ajuda sao tratados
-// aqui mesmo, apenas para dispositivos da allowlist.
-
 const path = require('path');
 const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
@@ -214,8 +205,6 @@ wa.on('message', async (msg) => {
     const candidatos = [contato.number, contato.id && contato.id.user, msg.from].map(id).filter(Boolean);
     const permitidos = [...AUTORIZADOS, ...AUTORIZADOS_LID];
     const numero = candidatos.find((c) => permitidos.includes(c)) || candidatos[0] || '';
-    // DEPURACAO (pode remover depois)
-    console.log(`[debug] recebida: from=${msg.from} candidatos=${JSON.stringify(candidatos)} autorizado=${permitidos.includes(numero)} texto="${(msg.body || '').slice(0, 40)}"`);
     await processar(msg, numero);
   } catch (e) {
     console.error('[whatsapp] erro ao tratar mensagem:', e);
@@ -241,8 +230,6 @@ wa.on('message_create', async (msg) => {
       id(contatoChat.number) === proprio ||
       id(msg.to) === proprio;
 
-    // DEPURACAO (pode remover depois)
-    console.log(`[debug] enviada por mim: to=${msg.to} ehVoce=${ehVoce} texto="${(msg.body || '').slice(0, 40)}"`);
 
     if (!ehVoce) return;                                   // so a conversa consigo mesmo
     await processar(msg, proprio);
