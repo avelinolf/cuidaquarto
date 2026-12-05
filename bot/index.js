@@ -135,7 +135,7 @@ function tratarComandoDireto(texto) {
   if (cmd === '/ajuda') {
     return {
       resposta:
-        'Comandos:\n/status\n/ligar <dispositivo>\n/desligar <dispositivo>\n' +
+        'Comandos:\n/status\n/resumo\n/ligar <dispositivo>\n/desligar <dispositivo>\n' +
         `Dispositivos: ${DISPOSITIVOS.join(', ')}\n` +
         'Ou escreva em linguagem natural.',
       executado: 'ajuda',

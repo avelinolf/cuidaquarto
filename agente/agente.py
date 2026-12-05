@@ -10,6 +10,9 @@ Camada de seguranca (Secao 6 do enunciado):
   - limites .................... desligamento automatico (padrao 30 min, maximo 60)
   - auditoria .................. logs/agente.jsonl
   - fallback ................... se o LLM falhar, responde com os comandos /status etc.
+
+Desafio criativo: RESUMO DIARIO. Comando /resumo (ou "como foi o dia?") e envio
+automatico todo dia as RESUMO_HORARIO (padrao 18:00) para os numeros autorizados.
 """
 import json
 import os
@@ -42,6 +45,7 @@ DURACAO_PADRAO_MIN = 30
 DURACAO_MAX_MIN = 60
 CONFIRMACAO_TTL_S = 60
 MAX_VOLTAS_LLM = 4
+RESUMO_HORARIO = os.getenv("RESUMO_HORARIO", "18:00")   # HH:MM, hora local do computador
 
 TOPICO_ENTRADA = "bot/entrada"
 TOPICO_SAIDA = "bot/saida"
@@ -182,6 +186,38 @@ def consultar_historico(sensor, horas=1):
     }
 
 
+def resumo_do_dia(horas=24):
+    """Dados do resumo: estatisticas dos dois sensores + estado atual."""
+    return {
+        "periodo_horas": horas,
+        "temperatura": consultar_historico("temperatura", horas),
+        "umidade": consultar_historico("umidade", horas),
+        "dispositivos": dict(estado["dispositivos"]),
+        "sensor_status": estado["sensor"],
+    }
+
+
+def formatar_resumo(r):
+    """Texto do resumo montado por codigo (nao depende do LLM)."""
+    horas = r["periodo_horas"]
+    linhas = [f"📊 Resumo do quarto (últimas {horas:g} h)"]
+    for chave, rotulo, un in (("temperatura", "🌡️ Temperatura", "°C"), ("umidade", "💧 Umidade", "%")):
+        d = r[chave]
+        if "erro" in d:
+            linhas.append(f"{rotulo}: sem dados suficientes")
+            continue
+        linha = (f"{rotulo}: média {d['media']}{un} (mín {d['minimo']}, máx {d['maximo']}), "
+                 f"tendência {d['tendencia']}")
+        if d["cobertura_real_horas"] < horas * 0.9:
+            linha += f" [dados de {d['cobertura_real_horas']:g} h]"
+        linhas.append(linha)
+    ligados = [n for n, v in r["dispositivos"].items() if v == "ON"]
+    linhas.append("Ligados agora: " + (", ".join(ligados) if ligados else "nenhum"))
+    if r["sensor_status"] != "online":
+        linhas.append("⚠️ Sensor sem comunicação no momento.")
+    return "\n".join(linhas)
+
+
 def _cancelar_timer(nome):
     t = timers.pop(nome, None)
     if t:
@@ -243,6 +279,7 @@ def controlar_dispositivo(nome, acao, duracao_min=None, _de="?"):
 FERRAMENTAS = {
     "ler_sensor": lambda de, a: ler_sensor(a.get("nome", "todos")),
     "listar_dispositivos": lambda de, a: listar_dispositivos(),
+    "resumo_do_dia": lambda de, a: resumo_do_dia(a.get("horas", 24)),
     "consultar_historico": lambda de, a: consultar_historico(a.get("sensor", ""), a.get("horas", 1)),
     "controlar_dispositivo": lambda de, a: controlar_dispositivo(
         a.get("nome", ""), a.get("acao", ""), a.get("duracao_min"), _de=de),
@@ -262,6 +299,12 @@ TOOLS_SCHEMA = [
             "sensor": {"type": "string", "enum": ["temperatura", "umidade"]},
             "horas": {"type": "number", "description": "Janela em horas (0.05 a 24)"}},
             "required": ["sensor", "horas"]}}},
+    {"type": "function", "function": {
+        "name": "resumo_do_dia",
+        "description": "Resumo do período (padrão 24 h): média, mínimo, máximo e tendência de temperatura e umidade, e dispositivos ligados.",
+        "parameters": {"type": "object", "properties": {
+            "horas": {"type": "number", "description": "Janela em horas (padrão 24)"}},
+            "required": []}}},
     {"type": "function", "function": {
         "name": "listar_dispositivos",
         "description": "Lista os dispositivos e se estão ligados (ON) ou desligados (OFF).",
@@ -312,6 +355,49 @@ def perguntar_ao_llm(llm, de, texto):
     return "Não consegui concluir o pedido. Tente reformular.", execucoes
 
 
+def montar_resumo(llm):
+    """Resumo em texto + um comentario curto do LLM (opcional)."""
+    texto = formatar_resumo(resumo_do_dia(24))
+    try:
+        resp = llm.chat.completions.create(
+            model=LLM_MODEL, temperature=0.2,
+            messages=[
+                {"role": "system", "content": "Você comenta resumos do quarto de um idoso ou criança. "
+                 "Em UMA frase curta em português, aponte o que merece atenção (calor acima de 28 °C, "
+                 "umidade abaixo de 40 %, sensor offline) ou diga que está tudo normal. Não invente dados."},
+                {"role": "user", "content": texto}])
+        comentario = (resp.choices[0].message.content or "").strip()
+        if comentario:
+            texto += "\n\n💬 " + comentario
+    except Exception as e:   # sem comentario se o LLM falhar; o resumo sai igual
+        print(f"[agente] resumo sem comentario do LLM: {type(e).__name__}")
+    return texto
+
+
+def parse_horario(valor):
+    try:
+        h, m = valor.strip().split(":")
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h, m
+    except (ValueError, AttributeError):
+        pass
+    return 18, 0
+
+
+def agendador_resumo(llm):
+    hora, minuto = parse_horario(RESUMO_HORARIO)
+    ultimo_dia = None
+    while True:
+        t = time.localtime()
+        if (t.tm_hour, t.tm_min) == (hora, minuto) and ultimo_dia != t.tm_yday:
+            ultimo_dia = t.tm_yday
+            texto = montar_resumo(llm)
+            enviar("autorizados", texto)
+            auditar({"evento": "resumo_diario_enviado", "texto": texto})
+        time.sleep(20)
+
+
 def tratar_confirmacao(de, texto):
     """Devolve a resposta se o texto era SIM/NAO de uma confirmacao pendente, senao None."""
     t = texto.strip().upper().replace("Ã", "A")
@@ -330,8 +416,12 @@ def tratar_confirmacao(de, texto):
 
 def processar(llm, de, texto):
     try:
-        resposta = tratar_confirmacao(de, texto)
         execucoes = []
+        if texto.strip().lower() == "/resumo":
+            resposta = montar_resumo(llm)
+            execucoes = [{"tool": "resumo_do_dia", "args": {"horas": 24}, "resultado": "enviado"}]
+        else:
+            resposta = tratar_confirmacao(de, texto)
         if resposta is None:
             resposta, execucoes = perguntar_ao_llm(llm, de, texto)
         auditar({"de": de, "pedido": texto, "execucoes": execucoes, "resposta": resposta})
@@ -392,7 +482,9 @@ def main():
     _cliente_mqtt.on_connect = on_connect
     _cliente_mqtt.on_message = criar_on_message(llm, executor)
     _cliente_mqtt.connect(HOST, PORT, 60)
+    threading.Thread(target=agendador_resumo, args=(llm,), daemon=True).start()
     print(f"[agente] modelo={LLM_MODEL} base_url={LLM_BASE_URL}")
+    print(f"[agente] resumo diario agendado para {RESUMO_HORARIO}")
     _cliente_mqtt.loop_forever()
 
 
